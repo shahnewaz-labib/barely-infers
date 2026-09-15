@@ -1,0 +1,12 @@
+{
+  "device": "mps",
+  "dtype": "torch.bfloat16",
+  "model": "Qwen2.5-0.5B-Instruct",
+  "prompt_tokens": 15,
+  "generated_tokens": 64,
+  "prefill_ms": 290.7,
+  "decode_tok_per_s": 9.69,
+  "ms_per_token": 103.2,
+  "kv_cache": false,
+  "allocated_mem_mb": 997.2
+}

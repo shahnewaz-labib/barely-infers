@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+models/
+.env
+.env.*
+!.env.example
+etc/ca-bundle.pem
+*.safetensors
+*.gguf
+.pytest_cache/
+.ruff_cache/

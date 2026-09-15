@@ -1,0 +1,94 @@
+# barely-infers — Roadmap
+
+> Goal: build an LLM inference server from first principles, with measured improvement at every milestone.
+> The story arc: naive loop → KV cache → server → continuous batching → published benchmarks.
+> **Rule: record a tokens/sec number before AND after every performance change.**
+
+---
+
+## Milestone 0 — Baseline: dumbest working generator
+
+**Target artifact:** CLI that streams generated text · **Metric to capture:** batch=1 tokens/sec (the "before" number)
+
+- [x] Set up environment (`uv`, `torch`, `tokenizers`, `safetensors`)
+- [x] Verify device works: MPS on Mac (`torch.backends.mps.is_available()`) or CUDA on rented GPU
+- [x] Download Qwen2.5-0.5B-Instruct weights (local CA bundle needed for download; excluded from Git)
+- [x] Load weights manually with `safetensors` + config JSON (don't use `AutoModelForCausalLM` for the engine path)
+- [x] Run one forward pass by hand: embeddings → layers → logits; sanity-check output shape
+- [x] Implement `generate()` — naive loop, re-feed full token sequence every step
+- [x] Implement greedy decoding first, then temperature sampling
+- [x] Add top-k / top-p sampling
+- [x] Wire up tokenizer (HuggingFace `tokenizers` lib is fine — writing BPE is a separate project)
+- [x] CLI: `python -m engine "Once upon a time"` streams tokens as they're produced
+- [x] Write `bench/bench_basic.py`: initial throughput and prompt-forward timing
+- [ ] Separate warm-up, prefill, decode, and time-to-first-token measurements
+- [ ] Validate forward-pass outputs against a reference implementation
+- [x] 📊 Record baseline numbers in `bench/results/BASELINE.md` → **9.7 tok/s naive**
+
+## Milestone 1 — KV cache
+
+**Target artifact:** cached generator · **Metric:** measured speedup over baseline, not a guaranteed target
+
+- [ ] Restructure forward pass to accept `past_key_values` (per-layer K/V tensors) and return new ones
+- [ ] Decode path: run ONLY the newest token through the model, attend to cached K/V
+- [ ] Prefill path: process entire prompt once, populate cache, then switch to decode
+- [ ] Correctness test: compare cached and naive logits within numerical tolerance and check greedy token agreement
+- [ ] Handle max context length — truncate/evict or hard-fail cleanly
+- [ ] Measure memory growth per token (MB/token) so cache sizing is quantified
+- [ ] Extend bench script: compare naive vs cached side-by-side
+- [ ] 📊 Record speedup factor in `bench/results/M1_KV_CACHE.md`
+
+## Milestone 2 — HTTP server
+
+**Target artifact:** FastAPI service with streaming · **Metric to capture:** behavior under concurrent load (expect queuing)
+
+- [ ] FastAPI app skeleton with health endpoint
+- [ ] `POST /v1/generate` — JSON `{prompt, max_tokens, temperature}` → completed text
+- [ ] `GET /v1/generate_stream` (SSE) — token-by-token streaming events
+- [ ] Async endpoints; single global engine instance behind a lock/queue
+- [ ] Request validation + graceful errors (bad params, context overflow)
+- [ ] Cancellation: client disconnect stops generation (freeing GPU work early)
+- [ ] Write own concurrent load tester `bench/load_test.py` (threads/asyncio + latency histogram)
+- [ ] Load test at concurrency = 1, 2, 4, 8 — plot throughput + p50/p95/p99 latency
+- [ ] 📊 Record results in `bench/results/M2_SERVER.md` (note where it flat-lines and why)
+
+## Milestone 3 — Continuous batching (the core of the project)
+
+**Target artifact:** scheduler serving N requests concurrently · **Metric:** throughput and latency versus M2 under matched load
+
+- [ ] Refactor generate loop into step-based engine: `scheduler.step()` advances ALL running sequences one token
+- [ ] Static batching first: pad running batch to longest sequence, measure win
+- [ ] Sequence lifecycle states: `QUEUED → PREFILLING → DECODING → FINISHED`
+- [ ] Per-sequence finish detection (EOS / max_tokens) inside batched step
+- [ ] **Continuous admission:** finished sequence evicted → queued request admitted immediately mid-batch
+- [ ] Left-padding / position-id handling so padded rows don't corrupt real ones
+- [ ] Backpressure: cap concurrent sequences by KV-cache memory budget, not request count
+- [ ] Streaming still works per-request while batched (route correct slices of logits/tokens)
+- [ ] Load test same matrix as M2 (concurrency 1–32): throughput + latency curves
+- [ ] Profile: find the new bottleneck (likely memory bandwidth or Python overhead) — write down findings
+- [ ] 📊 Record results in `bench/results/M3_BATCHING.md`
+
+## Milestone 4 — Polish, publish, compare against vLLM
+
+**Target artifact:** public repo + README deep-dive + deployed endpoint
+
+- [ ] Benchmark suite runs end-to-end with one command, outputs charts (matplotlib PNGs into `bench/results/`)
+- [ ] Serve same model via vLLM; run identical load tests; add honest comparison table/graphs
+- [ ] README: architecture diagram, design choices, dead ends, bottleneck analysis, numbers story (M0→M3)
+- [ ] Config via env vars/model args; clean logging; type hints; basic unit tests for cache + scheduler
+- [ ] Deploy somewhere public (HF Space / small cloud box) with a live URL
+- [ ] Optional stretch (pick ONE if time remains):
+  - [ ] Int8 weight quantization + quality/speed comparison
+  - [ ] Prefix caching (shared system prompt reuses KV)
+  - [ ] Speculative decoding with a tiny draft model
+
+---
+
+## Progress log
+
+| Date | Milestone | tokens/sec | Notes |
+|---|---|---|---|
+| 2026-08-25 | M0 baseline | 9.7 (MPS, bf16) | naive full-recompute; prefill 290ms @15 tok |
+| | M1 KV cache | | |
+| | M2 server | | |
+| | M3 batching | | |

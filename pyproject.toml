@@ -1,0 +1,17 @@
+[project]
+name = "barely-infers"
+version = "0.1.0"
+description = "A minimal LLM inference engine built from first principles"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.13",
+    "safetensors>=0.8",
+    "huggingface-hub>=1.28",
+    "tokenizers>=0.23",
+    "numpy>=2.5",
+]
+
+# We run the engine straight from the repo (`python -m engine`),
+# so the project itself doesn't need to be installed as a package.
+[tool.uv]
+package = false
