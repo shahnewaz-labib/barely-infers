@@ -26,9 +26,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch
 
 from engine.generator import GenerationParams, Generator
+from engine.cache import KVCache
 
 
-def bench(device: str, max_new_tokens: int, trials: int = 3) -> dict:
+def bench(device: str, max_new_tokens: int, trials: int = 3, use_kv_cache: bool = True) -> dict:
     if trials < 1:
         raise ValueError("trials must be at least 1")
     if max_new_tokens < 0:
@@ -38,14 +39,14 @@ def bench(device: str, max_new_tokens: int, trials: int = 3) -> dict:
     gen = Generator("Qwen/Qwen2.5-0.5B-Instruct", device=device)
 
     # Warm up before starting any measurement.
-    warmup_params = GenerationParams(max_new_tokens=8, temperature=0)
+    warmup_params = GenerationParams(max_new_tokens=8, temperature=0, use_kv_cache=use_kv_cache)
     for _ in gen.generate(prompt, warmup_params):
         pass
 
     if device == "mps":
         torch.mps.synchronize()
 
-    results = [run_trial(gen, prompt, device, max_new_tokens) for _ in range(trials)]
+    results = [run_trial(gen, prompt, device, max_new_tokens, use_kv_cache) for _ in range(trials)]
     medians = {}
     for metric in ("prefill_ms", "ttft_ms", "decode_tok_per_s", "tpot_ms", "allocated_mem_mb"):
         values = [result[metric] for result in results if result[metric] is not None]
@@ -58,25 +59,35 @@ def bench(device: str, max_new_tokens: int, trials: int = 3) -> dict:
         "prompt_tokens": len(gen.encode(prompt)),
         "max_new_tokens": max_new_tokens,
         "temperature": 0,
-        "kv_cache": False,
+        "kv_cache": use_kv_cache,
+        "kv_cache_bytes_per_token": (
+            2 * gen.cfg.num_hidden_layers * gen.cfg.num_key_value_heads * gen.cfg.head_dim
+            * gen.model.weights["model.embed_tokens.weight"].element_size()
+            if use_kv_cache else 0
+        ),
         "num_trials": trials,
         "median": medians,
         "trials": results,
     }
 
 
-def run_trial(gen: Generator, prompt: str, device: str, max_new_tokens: int) -> dict:
+def run_trial(
+    gen: Generator, prompt: str, device: str, max_new_tokens: int,
+    use_kv_cache: bool = True,
+) -> dict:
     # Each generation starts fresh; loading and warm-up happen in bench().
     ids = list(gen.encode(prompt))
+    prefill_cache = KVCache(gen.cfg.num_hidden_layers) if use_kv_cache else None
     if device == "mps":
         torch.mps.synchronize()
     t0 = time.perf_counter()
-    gen.model.forward(ids)  # measured prompt forward pass
+    gen.model.forward(ids, cache=prefill_cache)  # measured prompt forward pass
     if device == "mps":
         torch.mps.synchronize()
     prefill_s = time.perf_counter() - t0
+    del prefill_cache  # Generation owns a separate, fresh cache.
 
-    params = GenerationParams(max_new_tokens=max_new_tokens, temperature=0)
+    params = GenerationParams(max_new_tokens=max_new_tokens, temperature=0, use_kv_cache=use_kv_cache)
     n = 0
     first_token_at = None
     last_token_at = None
@@ -120,13 +131,15 @@ if __name__ == "__main__":
     ap.add_argument("--device", default="mps", choices=["mps", "cpu"])
     ap.add_argument("--max-new-tokens", type=int, default=64)
     ap.add_argument("--trials", type=int, default=3, help="number of measured runs (default: 3)")
+    ap.add_argument("--kv-cache", action=argparse.BooleanOptionalAction, default=True,
+                    help="reuse attention keys/values (default: enabled)")
     args = ap.parse_args()
     if args.trials < 1:
         ap.error("--trials must be at least 1")
     if args.max_new_tokens < 0:
         ap.error("--max-new-tokens must be non-negative")
 
-    result = bench(args.device, args.max_new_tokens, args.trials)
+    result = bench(args.device, args.max_new_tokens, args.trials, args.kv_cache)
     print(json.dumps(result, indent=2))
 
     out_dir = Path(__file__).parent / "results"

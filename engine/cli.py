@@ -10,7 +10,7 @@ from .generator import GenerationParams, Generator
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="minimal LLM inference engine (Milestone 0)")
+    parser = argparse.ArgumentParser(description="barely-infers: minimal LLM inference engine")
     parser.add_argument("prompt", nargs="+", help="prompt text")
     parser.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
     parser.add_argument("--device", default="mps", choices=["mps", "cpu"])
@@ -19,6 +19,8 @@ def main() -> None:
                         help="0 = greedy decoding")
     parser.add_argument("--top-k", type=int)
     parser.add_argument("--top-p", type=float)
+    parser.add_argument("--kv-cache", action=argparse.BooleanOptionalAction, default=True,
+                        help="reuse attention keys/values (default: enabled)")
     args = parser.parse_args()
 
     prompt = " ".join(args.prompt)
@@ -32,6 +34,7 @@ def main() -> None:
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
+        use_kv_cache=args.kv_cache,
     )
 
     # stream tokens; cumulative decode avoids printing broken multibyte chars
@@ -46,8 +49,9 @@ def main() -> None:
         n_tokens += 1
     elapsed = time.perf_counter() - t_start
 
+    mode = "KV cache" if args.kv_cache else "naive full-recompute loop"
     print(f"\n--- {n_tokens} tokens in {elapsed:.2f}s "
-          f"({n_tokens / elapsed:.2f} tok/s, naive full-recompute loop)",
+          f"({n_tokens / elapsed:.2f} tok/s, {mode})",
           file=sys.stderr)
 
 

@@ -4,9 +4,8 @@ Design notes (Milestone 0):
 - Pure tensor math on purpose: no nn.Linear, no nn.Module, no AutoModelForCausalLM.
   Every matmul, norm, and rotation is visible here. This file IS the lesson.
 - Weights are loaded directly from safetensors into plain dicts of tensors.
-- The forward pass processes the FULL sequence every call (naive mode).
-  Milestone 1 adds a KV cache; correctness is defined as producing identical
-  tokens to this implementation.
+- The forward pass supports full recomputation or a per-sequence KV cache.
+  Cached calls process only new tokens; previous keys/values are reused.
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ import torch
 from safetensors.torch import load_file
 
 from .config import ModelConfig
+from .cache import KVCache, LayerKV
 
 Tensor = torch.Tensor
 
@@ -85,26 +85,30 @@ def causal_self_attention(
 ) -> Tensor:
     """Multi-head causal attention with grouped-query attention (GQA).
 
-    Shapes: q [T, H*hd], k/v [T, KV*hd] where H = KV * group_size.
+    Shapes: q [T, H*hd], k/v [S, KV*hd], where S includes cached tokens.
     Returns [T, H*hd].
     """
     T = q.shape[0]
+    S = k.shape[0]
     group_size = n_q_heads // n_kv_heads
 
     # split heads: [H, T, hd]
     qh = q.view(T, n_q_heads, head_dim).transpose(0, 1)
-    kh = k.view(T, n_kv_heads, head_dim).transpose(0, 1)
-    vh = v.view(T, n_kv_heads, head_dim).transpose(0, 1)
+    kh = k.view(S, n_kv_heads, head_dim).transpose(0, 1)
+    vh = v.view(S, n_kv_heads, head_dim).transpose(0, 1)
 
     # GQA: each kv head is shared by `group_size` consecutive query heads
     kh = kh.repeat_interleave(group_size, dim=0)
     vh = vh.repeat_interleave(group_size, dim=0)
 
-    # scaled dot-product scores [H, T, T]
+    # scaled dot-product scores [H, T, S]
     scores = (qh @ kh.transpose(-1, -2)) / math.sqrt(head_dim)
 
     # causal mask: token t may only attend to positions <= t
-    mask = torch.ones(T, T, device=q.device, dtype=torch.bool).tril()
+    # New queries start after the cached prefix, not at position zero.
+    query_positions = torch.arange(S - T, S, device=q.device)
+    key_positions = torch.arange(S, device=q.device)
+    mask = key_positions[None, :] <= query_positions[:, None]
     scores = scores.masked_fill(~mask, float("-inf"))
 
     attn = torch.softmax(scores.float(), dim=-1).to(v.dtype)  # fp32 softmax
@@ -140,7 +144,10 @@ class Qwen2:
             y = y + self.weights[bias_key]
         return y
 
-    def _attention(self, x: Tensor, layer: int, cos: Tensor, sin: Tensor) -> Tensor:
+    def _attention(
+        self, x: Tensor, layer: int, cos: Tensor, sin: Tensor,
+        past: LayerKV | None = None,
+    ) -> tuple[Tensor, LayerKV]:
         p = f"model.layers.{layer}.self_attn"
         cfg = self.cfg
         q = apply_rope(
@@ -154,8 +161,12 @@ class Qwen2:
             cos, sin,
         ).transpose(0, 1).reshape(x.shape[0], -1)
         v = self._linear(x, f"{p}.v_proj")
+        if past is not None:
+            # Keys were already rotated at their original positions.
+            k = torch.cat([past[0], k], dim=0)
+            v = torch.cat([past[1], v], dim=0)
         attn_out = causal_self_attention(q, k, v, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim)
-        return self._linear(attn_out, f"{p}.o_proj")
+        return self._linear(attn_out, f"{p}.o_proj"), (k, v)
 
     def _mlp(self, x: Tensor, layer: int) -> Tensor:
         """SwiGLU: down(silu(gate(x)) * up(x))"""
@@ -164,28 +175,44 @@ class Qwen2:
         up = self._linear(x, f"{p}.up_proj")
         return self._linear(gate * up, f"{p}.down_proj")
 
-    def _layer(self, x: Tensor, layer: int, cos: Tensor, sin: Tensor) -> Tensor:
+    def _layer(
+        self, x: Tensor, layer: int, cos: Tensor, sin: Tensor,
+        past: LayerKV | None = None,
+    ) -> tuple[Tensor, LayerKV]:
         p = f"model.layers.{layer}"
         h = rms_norm(x, self.weights[f"{p}.input_layernorm.weight"], self.cfg.rms_norm_eps)
-        x = x + self._attention(h, layer, cos, sin)          # residual 1
+        attn_out, kv = self._attention(h, layer, cos, sin, past)
+        x = x + attn_out                                     # residual 1
         h = rms_norm(x, self.weights[f"{p}.post_attention_layernorm.weight"], self.cfg.rms_norm_eps)
-        return x + self._mlp(h, layer)                        # residual 2
+        return x + self._mlp(h, layer), kv                    # residual 2
 
     # -- public API ----------------------------------------------------------
 
-    def forward(self, tokens: list[int]) -> Tensor:
-        """Full-sequence forward pass. tokens: [T] ids → logits [T, vocab].
+    @torch.inference_mode()
+    def forward(self, tokens: list[int], cache: KVCache | None = None) -> Tensor:
+        """New token IDs [T] → logits [T, vocab].
 
-        NAIVE MODE: recomputes everything for every prefix on every call.
-        This is the baseline Milestone 1 will optimize with a KV cache.
+        Without a cache, pass the full sequence. With a cache, pass the prompt
+        once, then only new tokens. The cache is updated after a successful call.
         """
         T = len(tokens)
+        if not T:
+            raise ValueError("forward requires at least one token")
+        offset = cache.length if cache is not None else 0
+        if cache is not None and len(cache.layers) != self.cfg.num_hidden_layers:
+            raise ValueError("cache layer count does not match the model")
+        if offset + T > self.cfg.max_position_embeddings:
+            raise ValueError(f"context exceeds {self.cfg.max_position_embeddings} tokens")
         x = self.weights["model.embed_tokens.weight"][tokens]     # [T, H]
-        positions = torch.arange(T, device=self.device)
+        positions = torch.arange(offset, offset + T, device=self.device)
         cos, sin = rope_cos_sin(positions, self.cfg.head_dim, self.cfg.rope_theta, self.device)
 
+        updated_layers = []
         for layer in range(self.cfg.num_hidden_layers):
-            x = self._layer(x, layer, cos, sin)
+            past = cache.layers[layer] if cache is not None else None
+            x, kv = self._layer(x, layer, cos, sin, past)
+            if cache is not None:
+                updated_layers.append(kv)
 
         x = rms_norm(x, self.weights["model.norm.weight"], self.cfg.rms_norm_eps)
 
@@ -193,4 +220,8 @@ class Qwen2:
             logits = x @ self.weights["model.embed_tokens.weight"].T
         else:
             logits = self._linear(x, "lm_head")
-        return logits.float()
+        logits = logits.float()
+        if cache is not None:
+            cache.layers = updated_layers
+            cache.length = offset + T
+        return logits

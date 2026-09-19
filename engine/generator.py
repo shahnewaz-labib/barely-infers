@@ -1,9 +1,4 @@
-"""Autoregressive generation loop (naive baseline).
-
-Milestone 0 deliberately recomputes the full forward pass for the entire
-sequence at every step, including a quadratic full-attention calculation.
-This is the baseline for measuring Milestone 1's KV-cache improvements.
-"""
+"""Autoregressive generation with optional per-generation KV caching."""
 
 from __future__ import annotations
 
@@ -13,6 +8,7 @@ from pathlib import Path
 from tokenizers import Tokenizer
 
 from .config import ModelConfig
+from .cache import KVCache
 from .model import Qwen2
 from .sampler import sample
 
@@ -23,6 +19,7 @@ class GenerationParams:
     temperature: float = 0.7      # 0 → greedy
     top_k: int | None = None
     top_p: float | None = None
+    use_kv_cache: bool = True
 
 
 def resolve_model_dir(model: str) -> Path:
@@ -73,9 +70,19 @@ class Generator:
         tokens = list(self.encode(prompt))
         if not tokens:
             raise ValueError("prompt encoded to zero tokens")
+        if params.max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be non-negative")
+        # Reserve room for the entire requested output rather than silently truncating.
+        if len(tokens) + params.max_new_tokens > self.cfg.max_position_embeddings:
+            raise ValueError(
+                f"prompt plus requested output exceeds {self.cfg.max_position_embeddings} tokens"
+            )
+
+        cache = KVCache(self.cfg.num_hidden_layers) if params.use_kv_cache else None
+        model_input = tokens
 
         for _ in range(params.max_new_tokens):
-            logits = self.model.forward(tokens)[-1]          # last position only
+            logits = self.model.forward(model_input, cache=cache)[-1]
             next_id = sample(
                 logits,
                 temperature=params.temperature,
@@ -85,4 +92,5 @@ class Generator:
             if next_id == self.eos_token_id:
                 break
             tokens.append(next_id)
+            model_input = [next_id] if cache is not None else tokens
             yield next_id

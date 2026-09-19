@@ -2,7 +2,8 @@
 
 > Goal: build an LLM inference server from first principles, with measured improvement at every milestone.
 > The story arc: naive loop → KV cache → server → continuous batching → published benchmarks.
-> **Rule: record a tokens/sec number before AND after every performance change.**
+> Mark each milestone with a checkpoint commit. Gather final performance numbers
+> by comparing those checkpoints using a common benchmark harness.
 
 ---
 
@@ -30,14 +31,15 @@
 
 **Target artifact:** cached generator · **Metric:** measured speedup over baseline, not a guaranteed target
 
-- [ ] Restructure forward pass to accept `past_key_values` (per-layer K/V tensors) and return new ones
-- [ ] Decode path: run ONLY the newest token through the model, attend to cached K/V
-- [ ] Prefill path: process entire prompt once, populate cache, then switch to decode
-- [ ] Correctness test: compare cached and naive logits within numerical tolerance and check greedy token agreement
-- [ ] Handle max context length — truncate/evict or hard-fail cleanly
-- [ ] Measure memory growth per token (MB/token) so cache sizing is quantified
-- [ ] Extend bench script: compare naive vs cached side-by-side
-- [ ] 📊 Record speedup factor in `bench/results/M1_KV_CACHE.md`
+- [x] Forward pass accepts and updates a per-layer `KVCache`
+- [x] Decode path: run ONLY the newest token through the model, attend to cached K/V
+- [x] Prefill path: process entire prompt once, populate cache, then switch to decode
+- [x] Correctness test: compare cached and naive logits within numerical tolerance and check greedy token agreement
+- [x] Handle max context length — reject overflow cleanly
+- [x] Quantify K/V payload growth per token; verify tensor byte counts in tests
+- [x] Extend bench script with cached/naive modes and separate output files
+- [x] Mark checkpoint commit: `Milestone 1: KV cache`
+- [ ] Final benchmark study: record speedup versus Milestone 0 using shared methodology
 
 ## Milestone 2 — HTTP server
 

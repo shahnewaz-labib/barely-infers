@@ -22,6 +22,7 @@ class ModelConfig:
     rms_norm_eps: float
     rope_theta: float
     tie_word_embeddings: bool
+    max_position_embeddings: int = 32768
 
     @classmethod
     def from_model_dir(cls, model_dir: Path) -> "ModelConfig":
@@ -38,6 +39,7 @@ class ModelConfig:
             rms_norm_eps=raw["rms_norm_eps"],
             rope_theta=raw.get("rope_theta", 10_000.0),
             tie_word_embeddings=raw.get("tie_word_embeddings", False),
+            max_position_embeddings=raw.get("max_position_embeddings", 32768),
         )
         cfg.validate()
         return cfg

@@ -5,13 +5,14 @@ and the next token. It barely infers. We're working on that.
 
 ## Status
 
-Milestone 0: a working command-line generator for Qwen2.5-0.5B-Instruct.
+Milestone 1: a command-line generator with KV caching for Qwen2.5-0.5B-Instruct.
 The transformer forward pass, sampling, and generation loop are implemented
 directly in Python using PyTorch tensor operations. Existing libraries handle
 tokenization, model downloads, and safetensors loading.
 
-No training, KV cache, HTTP server, or batching yet. See [TODO.md](TODO.md)
-for the roadmap.
+Each generation owns a cache of attention keys/values at every layer. The
+prompt is processed once, then only the newest token is fed through the model.
+HTTP serving and batching are next. See [TODO.md](TODO.md) for the roadmap.
 
 ## Run
 
@@ -27,6 +28,15 @@ The default device is Apple silicon's MPS backend. For CPU execution:
 ```bash
 uv run python -m engine "Once upon a time" --device cpu --max-new-tokens 16
 ```
+
+KV caching is enabled by default. To run the original full-recompute path:
+
+```bash
+uv run python -m engine "Once upon a time" --max-new-tokens 32 --temperature 0 --no-kv-cache
+```
+
+Both modes reject prompts whose length plus requested output exceeds the
+model's configured context limit. Use a smaller `--max-new-tokens` or prompt.
 
 The first run downloads approximately 1 GB of model weights from Hugging Face
 into its local cache. Weights are not included in this repository. Use
@@ -44,6 +54,7 @@ prompt → token IDs → transformer → next-token scores → sampler
 |---|---|
 | `engine/config.py` | Model configuration |
 | `engine/model.py` | Weight loading and Qwen2 forward pass |
+| `engine/cache.py` | Per-sequence, per-layer keys/values and cache byte count |
 | `engine/sampler.py` | Greedy, temperature, top-k, and top-p sampling |
 | `engine/generator.py` | Tokenization and generation loop |
 | `engine/cli.py` | Command-line interface and text streaming |
@@ -54,6 +65,11 @@ prompt → token IDs → transformer → next-token scores → sampler
 ```bash
 uv run python bench/bench_basic.py --device mps --max-new-tokens 64 --trials 3
 ```
+
+Add `--no-kv-cache` for the naive path. Results are saved separately to
+`bench/results/kv_cache_mps.json` or `bench/results/naive_mps.json` (with `cpu`
+in the filename for CPU runs). Final performance comparisons will use milestone
+checkpoints and a shared benchmark methodology.
 
 The benchmark loads the model once, warms up with eight greedy tokens once,
 then measures `--trials` greedy runs (default: 3) with the same prompt and token
@@ -74,14 +90,35 @@ Decode timing ends at the last yielded token, excluding any later EOS work.
 Medians use available (non-null) values and remain `null` if none are available.
 Each trial records its actual generated-token count, since EOS can end a run
 before the limit. Allocated GPU memory is `null` on CPU, where it is not measured.
+This is a post-generation allocation snapshot, not peak memory: the generation's
+cache has already been released. `kv_cache_bytes_per_token` reports the exact
+K/V tensor payload growth per cached token, excluding allocator overhead and
+temporary concatenation buffers.
 
 The original approximately **9.7 tokens/second** result used a different timing
 method that included prompt processing in throughput. It is not directly
 comparable to the new decode metric. See [the historical baseline notes](bench/results/BASELINE.md).
 
+## Test
+
+```bash
+uv run python -m unittest discover -s tests -v
+```
+
+These CPU-only tests use a tiny deterministic model and require no download.
+They compare cached/uncached logits and greedy generation, check causal masking
+and position offsets, verify cache memory growth and context limits, and check
+that separate/interleaved generations do not share cache state.
+
+Cached and uncached calculations can differ slightly due to floating-point
+rounding, especially with bfloat16 on MPS. Near-tied scores can consequently
+produce different greedy continuations; exact text equality alone is not a
+general numerical correctness test.
+
 ## Limitations
 
-- Recomputes the entire sequence for each generated token.
+- The simple cache grows via tensor concatenation; no preallocation or paging.
+- Each new token still attends to all prior keys/values.
 - Has not yet been validated numerically against a reference implementation.
 - Uses raw text prompts without applying the model's instruction chat template.
 - Intended for learning, not production serving.
