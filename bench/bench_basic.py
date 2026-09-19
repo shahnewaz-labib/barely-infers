@@ -6,6 +6,7 @@ Measures:
   - prefill latency (prompt forward pass only, after warm-up)
   - time to first yielded token (including tokenization and sampling)
   - decode throughput and time per output token after the first token
+  - peak stored K/V payload and cached-token count during generation
 
 Loading and warm-up are excluded. Zero yielded tokens gives no TTFT;
 fewer than two yielded tokens gives no decode throughput or TPOT.
@@ -25,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 
-from engine.generator import GenerationParams, Generator
+from engine.generator import GenerationParams, GenerationStats, Generator
 from engine.cache import KVCache
 
 
@@ -48,9 +49,13 @@ def bench(device: str, max_new_tokens: int, trials: int = 3, use_kv_cache: bool 
 
     results = [run_trial(gen, prompt, device, max_new_tokens, use_kv_cache) for _ in range(trials)]
     medians = {}
-    for metric in ("prefill_ms", "ttft_ms", "decode_tok_per_s", "tpot_ms", "allocated_mem_mb"):
+    for metric in (
+        "prefill_ms", "ttft_ms", "decode_tok_per_s", "tpot_ms", "allocated_mem_mb",
+        "kv_cache_peak_mb", "kv_cache_peak_tokens",
+    ):
         values = [result[metric] for result in results if result[metric] is not None]
-        medians[metric] = round(median(values), 2) if values else None
+        precision = 6 if metric == "kv_cache_peak_mb" else 2
+        medians[metric] = round(median(values), precision) if values else None
 
     return {
         "device": device,
@@ -88,11 +93,12 @@ def run_trial(
     del prefill_cache  # Generation owns a separate, fresh cache.
 
     params = GenerationParams(max_new_tokens=max_new_tokens, temperature=0, use_kv_cache=use_kv_cache)
+    stats = GenerationStats()
     n = 0
     first_token_at = None
     last_token_at = None
     started_at = time.perf_counter()
-    for _ in gen.generate(prompt, params):
+    for _ in gen.generate(prompt, params, stats=stats):
         # Sampling returns a Python int via .item(), so the token is ready.
         arrived_at = time.perf_counter()
         n += 1
@@ -123,6 +129,8 @@ def run_trial(
         "decode_tok_per_s": decode_tok_per_s,
         "tpot_ms": tpot_ms,
         "allocated_mem_mb": mem_mb,
+        "kv_cache_peak_mb": round(stats.kv_cache_peak_bytes / 1e6, 6),
+        "kv_cache_peak_tokens": stats.kv_cache_peak_tokens,
     }
 
 

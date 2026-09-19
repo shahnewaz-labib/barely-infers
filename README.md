@@ -82,6 +82,8 @@ medians under `median`:
 | `ttft_ms` | Time from generation start to first yielded token, including tokenization and sampling |
 | `decode_tok_per_s` | `(N - 1) / (last token time - first token time)` |
 | `tpot_ms` | Average milliseconds per subsequent output token (inverse of decode throughput) |
+| `kv_cache_peak_mb` | Peak stored K/V tensor payload during generation, in decimal MB (1 MB = 1,000,000 bytes) |
+| `kv_cache_peak_tokens` | Maximum number of tokens stored in the generation's cache |
 
 `N` counts yielded output tokens, excluding the prompt and EOS. Model loading
 and warm-up are outside the timers. No yielded tokens means `ttft_ms` is
@@ -94,6 +96,14 @@ This is a post-generation allocation snapshot, not peak memory: the generation's
 cache has already been released. `kv_cache_bytes_per_token` reports the exact
 K/V tensor payload growth per cached token, excluding allocator overhead and
 temporary concatenation buffers.
+
+Cache peaks are recorded from the live cache before it is released, separately
+for each measured generation; medians summarize those per-trial peaks. The
+current cache only grows, so its final stored payload is its peak. This does
+not measure total or peak GPU allocation. Warm-up and the separate prefill
+probe are excluded. Both peak fields are zero with `--no-kv-cache` or when
+zero output tokens are requested. An immediate EOS can still leave a populated
+prompt cache even though no output token was yielded.
 
 The original approximately **9.7 tokens/second** result used a different timing
 method that included prompt processing in throughput. It is not directly

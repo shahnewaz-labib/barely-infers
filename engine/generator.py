@@ -22,6 +22,14 @@ class GenerationParams:
     use_kv_cache: bool = True
 
 
+@dataclass
+class GenerationStats:
+    """Cache payload captured before release, when generation ends or is closed."""
+
+    kv_cache_peak_bytes: int = 0
+    kv_cache_peak_tokens: int = 0
+
+
 def resolve_model_dir(model: str) -> Path:
     """Accept a local directory or a HuggingFace repo id; return a local path."""
     p = Path(model).expanduser()
@@ -64,8 +72,14 @@ class Generator:
     def decode(self, ids: list[int]) -> str:
         return self.tokenizer.decode(ids, skip_special_tokens=True)
 
-    def generate(self, prompt: str, params: GenerationParams | None = None):
+    def generate(
+        self, prompt: str, params: GenerationParams | None = None,
+        *, stats: GenerationStats | None = None,
+    ):
         """Yield generated token ids one at a time (streaming-friendly)."""
+        if stats is not None:
+            stats.kv_cache_peak_bytes = 0
+            stats.kv_cache_peak_tokens = 0
         params = params or GenerationParams()
         tokens = list(self.encode(prompt))
         if not tokens:
@@ -81,16 +95,23 @@ class Generator:
         cache = KVCache(self.cfg.num_hidden_layers) if params.use_kv_cache else None
         model_input = tokens
 
-        for _ in range(params.max_new_tokens):
-            logits = self.model.forward(model_input, cache=cache)[-1]
-            next_id = sample(
-                logits,
-                temperature=params.temperature,
-                top_k=params.top_k,
-                top_p=params.top_p,
-            )
-            if next_id == self.eos_token_id:
-                break
-            tokens.append(next_id)
-            model_input = [next_id] if cache is not None else tokens
-            yield next_id
+        try:
+            for _ in range(params.max_new_tokens):
+                logits = self.model.forward(model_input, cache=cache)[-1]
+                next_id = sample(
+                    logits,
+                    temperature=params.temperature,
+                    top_k=params.top_k,
+                    top_p=params.top_p,
+                )
+                if next_id == self.eos_token_id:
+                    break
+                tokens.append(next_id)
+                model_input = [next_id] if cache is not None else tokens
+                yield next_id
+        finally:
+            if stats is not None and cache is not None:
+                # This append-only cache never shrinks, so final size is peak
+                # stored payload. Count once, outside token-arrival timing.
+                stats.kv_cache_peak_bytes = cache.nbytes
+                stats.kv_cache_peak_tokens = cache.length

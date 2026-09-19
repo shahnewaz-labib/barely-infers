@@ -15,7 +15,7 @@ from safetensors.torch import save_file
 
 from engine.cache import KVCache
 from engine.config import ModelConfig
-from engine.generator import GenerationParams, Generator
+from engine.generator import GenerationParams, GenerationStats, Generator
 from engine.model import Qwen2
 
 
@@ -153,6 +153,59 @@ class KVCacheTests(unittest.TestCase):
                 list(gen.generate("", params))
             gen.eos_token_id = self.model.forward([2, 7])[-1].argmax().item()
             self.assertEqual(list(gen.generate("2 7", replace(params, max_new_tokens=4))), [])
+
+    def test_cache_stats_at_token_limit_and_after_close(self):
+        gen = self.make_generator()
+        params = GenerationParams(max_new_tokens=4, temperature=0)
+        stats = GenerationStats()
+        result = list(gen.generate("2 7 3", params, stats=stats))
+        self.assertEqual(len(result), 4)
+        self.assertEqual(stats.kv_cache_peak_tokens, 6)  # prompt + outputs except last
+        self.assertEqual(stats.kv_cache_peak_bytes, 6 * 128)
+
+        stream = gen.generate("2 7 3", params, stats=stats)
+        next(stream)
+        stream.close()
+        self.assertEqual(stats.kv_cache_peak_tokens, 3)
+        self.assertEqual(stats.kv_cache_peak_bytes, 3 * 128)
+
+    def test_cache_stats_for_eos_zero_budget_and_disabled_cache(self):
+        gen = self.make_generator()
+        params = GenerationParams(max_new_tokens=4, temperature=0)
+        stats = GenerationStats()
+        # EOS immediately after prefill: zero yielded tokens, but prompt is cached.
+        gen.eos_token_id = self.model.forward([2, 7])[-1].argmax().item()
+        self.assertEqual(list(gen.generate("2 7", params, stats=stats)), [])
+        self.assertEqual(stats.kv_cache_peak_tokens, 2)
+        self.assertEqual(stats.kv_cache_peak_bytes, 2 * 128)
+
+        # EOS after one output requires caching that output before stopping.
+        with patch("engine.generator.sample", side_effect=[3, gen.eos_token_id]):
+            self.assertEqual(list(gen.generate("2 7", params, stats=stats)), [3])
+        self.assertEqual(stats.kv_cache_peak_tokens, 3)
+        self.assertEqual(stats.kv_cache_peak_bytes, 3 * 128)
+
+        for overrides in ({"max_new_tokens": 0}, {"use_kv_cache": False}):
+            stats = GenerationStats(kv_cache_peak_bytes=123, kv_cache_peak_tokens=123)
+            list(gen.generate("2 7", replace(params, **overrides), stats=stats))
+            self.assertEqual(stats.kv_cache_peak_tokens, 0)
+            self.assertEqual(stats.kv_cache_peak_bytes, 0)
+
+    def test_benchmark_reports_per_trial_cache_payload_and_median(self):
+        from bench.bench_basic import bench
+
+        gen = self.make_generator()
+        gen.encode = lambda prompt: [2, 7, 3]
+        for cached in (True, False):
+            with patch("bench.bench_basic.Generator", return_value=gen):
+                result = bench("cpu", 4, trials=2, use_kv_cache=cached)
+            tokens = 6 if cached else 0
+            mb = tokens * 128 / 1e6
+            for trial in result["trials"]:
+                self.assertEqual(trial["kv_cache_peak_tokens"], tokens)
+                self.assertEqual(trial["kv_cache_peak_mb"], mb)
+            self.assertEqual(result["median"]["kv_cache_peak_tokens"], tokens)
+            self.assertEqual(result["median"]["kv_cache_peak_mb"], mb)
 
 
 if __name__ == "__main__":
