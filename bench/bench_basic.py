@@ -1,6 +1,6 @@
 """Benchmark harness for the inference engine.
 
-Usage: .venv/bin/python bench/bench_basic.py [--device mps] [--max-new-tokens 64]
+Usage: uv run python bench/bench_basic.py --device mps --max-new-tokens 64 --trials 3
 
 Measures:
   - prefill latency (prompt forward pass only, after warm-up)
@@ -9,6 +9,7 @@ Measures:
 
 Loading and warm-up are excluded. Zero yielded tokens gives no TTFT;
 fewer than two yielded tokens gives no decode throughput or TPOT.
+Loads and warms up once, then reports individual trials and per-metric medians.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from statistics import median
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -26,7 +28,12 @@ import torch
 from engine.generator import GenerationParams, Generator
 
 
-def bench(device: str, max_new_tokens: int) -> dict:
+def bench(device: str, max_new_tokens: int, trials: int = 3) -> dict:
+    if trials < 1:
+        raise ValueError("trials must be at least 1")
+    if max_new_tokens < 0:
+        raise ValueError("max_new_tokens must be non-negative")
+
     prompt = "The quick brown fox jumps over the lazy dog. The meaning of life is"
     gen = Generator("Qwen/Qwen2.5-0.5B-Instruct", device=device)
 
@@ -38,7 +45,31 @@ def bench(device: str, max_new_tokens: int) -> dict:
     if device == "mps":
         torch.mps.synchronize()
 
+    results = [run_trial(gen, prompt, device, max_new_tokens) for _ in range(trials)]
+    medians = {}
+    for metric in ("prefill_ms", "ttft_ms", "decode_tok_per_s", "tpot_ms", "allocated_mem_mb"):
+        values = [result[metric] for result in results if result[metric] is not None]
+        medians[metric] = round(median(values), 2) if values else None
+
+    return {
+        "device": device,
+        "dtype": str(gen.model.dtype),
+        "model": "Qwen2.5-0.5B-Instruct",
+        "prompt_tokens": len(gen.encode(prompt)),
+        "max_new_tokens": max_new_tokens,
+        "temperature": 0,
+        "kv_cache": False,
+        "num_trials": trials,
+        "median": medians,
+        "trials": results,
+    }
+
+
+def run_trial(gen: Generator, prompt: str, device: str, max_new_tokens: int) -> dict:
+    # Each generation starts fresh; loading and warm-up happen in bench().
     ids = list(gen.encode(prompt))
+    if device == "mps":
+        torch.mps.synchronize()
     t0 = time.perf_counter()
     gen.model.forward(ids)  # measured prompt forward pass
     if device == "mps":
@@ -70,22 +101,17 @@ def bench(device: str, max_new_tokens: int) -> dict:
             decode_tok_per_s = round((n - 1) / decode_s, 2)
             tpot_ms = round(decode_s / (n - 1) * 1000, 1)
 
-    mem_mb = 0.0
+    mem_mb = None
     if device == "mps":
-        mem_mb = torch.mps.current_allocated_memory() / 1e6
+        mem_mb = round(torch.mps.current_allocated_memory() / 1e6, 1)
 
     return {
-        "device": device,
-        "dtype": str(gen.model.dtype),
-        "model": "Qwen2.5-0.5B-Instruct",
-        "prompt_tokens": len(ids),
         "generated_tokens": n,
         "prefill_ms": round(prefill_s * 1000, 1),
         "ttft_ms": ttft_ms,
         "decode_tok_per_s": decode_tok_per_s,
         "tpot_ms": tpot_ms,
-        "kv_cache": False,
-        "allocated_mem_mb": round(mem_mb, 1),
+        "allocated_mem_mb": mem_mb,
     }
 
 
@@ -93,9 +119,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="mps", choices=["mps", "cpu"])
     ap.add_argument("--max-new-tokens", type=int, default=64)
+    ap.add_argument("--trials", type=int, default=3, help="number of measured runs (default: 3)")
     args = ap.parse_args()
+    if args.trials < 1:
+        ap.error("--trials must be at least 1")
+    if args.max_new_tokens < 0:
+        ap.error("--max-new-tokens must be non-negative")
 
-    result = bench(args.device, args.max_new_tokens)
+    result = bench(args.device, args.max_new_tokens, args.trials)
     print(json.dumps(result, indent=2))
 
     out_dir = Path(__file__).parent / "results"

@@ -52,10 +52,13 @@ prompt → token IDs → transformer → next-token scores → sampler
 ## Benchmark
 
 ```bash
-uv run python bench/bench_basic.py --device mps --max-new-tokens 64
+uv run python bench/bench_basic.py --device mps --max-new-tokens 64 --trials 3
 ```
 
-The benchmark warms up with eight greedy tokens, then measures a greedy run:
+The benchmark loads the model once, warms up with eight greedy tokens once,
+then measures `--trials` greedy runs (default: 3) with the same prompt and token
+limit. The JSON includes individual results under `trials` and per-metric
+medians under `median`:
 
 | Metric | Meaning |
 |---|---|
@@ -68,11 +71,13 @@ The benchmark warms up with eight greedy tokens, then measures a greedy run:
 and warm-up are outside the timers. No yielded tokens means `ttft_ms` is
 `null`; fewer than two means decode throughput and TPOT are `null`.
 Decode timing ends at the last yielded token, excluding any later EOS work.
+Medians use available (non-null) values and remain `null` if none are available.
+Each trial records its actual generated-token count, since EOS can end a run
+before the limit. Allocated GPU memory is `null` on CPU, where it is not measured.
 
 The original approximately **9.7 tokens/second** result used a different timing
 method that included prompt processing in throughput. It is not directly
 comparable to the new decode metric. See [the historical baseline notes](bench/results/BASELINE.md).
-Repeated trials and medians are still planned.
 
 ## Limitations
 
