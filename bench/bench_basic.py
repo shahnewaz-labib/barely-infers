@@ -42,7 +42,7 @@ def bench(device: str, max_new_tokens: int) -> dict:
         torch.mps.synchronize()
     prefill_s = time.perf_counter() - t0
 
-    params = GenerationParams(max_new_tokens=max_new_tokens, temperature=0.7)
+    params = GenerationParams(max_new_tokens=max_new_tokens, temperature=0)
     n = 0
     t0 = time.perf_counter()
     for _ in gen.generate(prompt, params):
