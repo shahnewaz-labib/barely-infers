@@ -3,9 +3,12 @@
 Usage: .venv/bin/python bench/bench_basic.py [--device mps] [--max-new-tokens 64]
 
 Measures:
-  - load time
-  - prefill latency (forward pass over the prompt)
-  - decode throughput (tokens/sec over a fixed generation window)
+  - prefill latency (prompt forward pass only, after warm-up)
+  - time to first yielded token (including tokenization and sampling)
+  - decode throughput and time per output token after the first token
+
+Loading and warm-up are excluded. Zero yielded tokens gives no TTFT;
+fewer than two yielded tokens gives no decode throughput or TPOT.
 """
 
 from __future__ import annotations
@@ -35,21 +38,37 @@ def bench(device: str, max_new_tokens: int) -> dict:
     if device == "mps":
         torch.mps.synchronize()
 
-    t0 = time.perf_counter()
     ids = list(gen.encode(prompt))
-    logits = gen.model.forward(ids)[-1]  # measured prompt forward pass
+    t0 = time.perf_counter()
+    gen.model.forward(ids)  # measured prompt forward pass
     if device == "mps":
         torch.mps.synchronize()
     prefill_s = time.perf_counter() - t0
 
     params = GenerationParams(max_new_tokens=max_new_tokens, temperature=0)
     n = 0
-    t0 = time.perf_counter()
+    first_token_at = None
+    last_token_at = None
+    started_at = time.perf_counter()
     for _ in gen.generate(prompt, params):
+        # Sampling returns a Python int via .item(), so the token is ready.
+        arrived_at = time.perf_counter()
         n += 1
-    if device == "mps":
-        torch.mps.synchronize()
-    decode_s = time.perf_counter() - t0
+        if first_token_at is None:
+            first_token_at = arrived_at
+        last_token_at = arrived_at
+
+    ttft_ms = None
+    decode_tok_per_s = None
+    tpot_ms = None
+    if first_token_at is not None:
+        ttft_ms = round((first_token_at - started_at) * 1000, 1)
+    if n > 1:
+        # Stop at the last yielded token, excluding any later EOS computation.
+        decode_s = last_token_at - first_token_at
+        if decode_s > 0:
+            decode_tok_per_s = round((n - 1) / decode_s, 2)
+            tpot_ms = round(decode_s / (n - 1) * 1000, 1)
 
     mem_mb = 0.0
     if device == "mps":
@@ -62,8 +81,9 @@ def bench(device: str, max_new_tokens: int) -> dict:
         "prompt_tokens": len(ids),
         "generated_tokens": n,
         "prefill_ms": round(prefill_s * 1000, 1),
-        "decode_tok_per_s": round(n / decode_s, 2),
-        "ms_per_token": round(decode_s / max(n, 1) * 1000, 1),
+        "ttft_ms": ttft_ms,
+        "decode_tok_per_s": decode_tok_per_s,
+        "tpot_ms": tpot_ms,
         "kv_cache": False,
         "allocated_mem_mb": round(mem_mb, 1),
     }

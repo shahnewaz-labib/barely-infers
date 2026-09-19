@@ -21,7 +21,8 @@
 - [x] Wire up tokenizer (HuggingFace `tokenizers` lib is fine — writing BPE is a separate project)
 - [x] CLI: `python -m engine "Once upon a time"` streams tokens as they're produced
 - [x] Write `bench/bench_basic.py`: initial throughput and prompt-forward timing
-- [ ] Separate warm-up, prefill, decode, and time-to-first-token measurements
+- [x] Separate warm-up, prefill, decode, and time-to-first-token measurements
+- [ ] Run three benchmark trials and report median metrics
 - [ ] Validate forward-pass outputs against a reference implementation
 - [x] 📊 Record baseline numbers in `bench/results/BASELINE.md` → **9.7 tok/s naive**
 

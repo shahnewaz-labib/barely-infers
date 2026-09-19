@@ -55,11 +55,24 @@ prompt → token IDs → transformer → next-token scores → sampler
 uv run python bench/bench_basic.py --device mps --max-new-tokens 64
 ```
 
-An initial run measured approximately **9.7 generated tokens/second** on MPS
-with bfloat16 weights. See [the baseline notes](bench/results/BASELINE.md).
-This is an exploratory measurement, not a controlled performance comparison:
-the generation timing includes prompt processing, and warm-up is not separated
-from the reported prefill measurement.
+The benchmark warms up with eight greedy tokens, then measures a greedy run:
+
+| Metric | Meaning |
+|---|---|
+| `prefill_ms` | Separate prompt forward-pass time, excluding tokenization |
+| `ttft_ms` | Time from generation start to first yielded token, including tokenization and sampling |
+| `decode_tok_per_s` | `(N - 1) / (last token time - first token time)` |
+| `tpot_ms` | Average milliseconds per subsequent output token (inverse of decode throughput) |
+
+`N` counts yielded output tokens, excluding the prompt and EOS. Model loading
+and warm-up are outside the timers. No yielded tokens means `ttft_ms` is
+`null`; fewer than two means decode throughput and TPOT are `null`.
+Decode timing ends at the last yielded token, excluding any later EOS work.
+
+The original approximately **9.7 tokens/second** result used a different timing
+method that included prompt processing in throughput. It is not directly
+comparable to the new decode metric. See [the historical baseline notes](bench/results/BASELINE.md).
+Repeated trials and medians are still planned.
 
 ## Limitations
 
