@@ -27,9 +27,17 @@ def bench(device: str, max_new_tokens: int) -> dict:
     prompt = "The quick brown fox jumps over the lazy dog. The meaning of life is"
     gen = Generator("Qwen/Qwen2.5-0.5B-Instruct", device=device)
 
+    # Warm up before starting any measurement.
+    warmup_params = GenerationParams(max_new_tokens=8, temperature=0)
+    for _ in gen.generate(prompt, warmup_params):
+        pass
+
+    if device == "mps":
+        torch.mps.synchronize()
+
     t0 = time.perf_counter()
     ids = list(gen.encode(prompt))
-    logits = gen.model.forward(ids)[-1]  # warmup + prefill in one shot
+    logits = gen.model.forward(ids)[-1]  # measured prompt forward pass
     if device == "mps":
         torch.mps.synchronize()
     prefill_s = time.perf_counter() - t0
