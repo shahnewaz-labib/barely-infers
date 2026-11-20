@@ -4,13 +4,18 @@ Endpoints:
   GET  /health
   POST /v1/generate         complete text in one JSON response
   POST /v1/generate_stream  server-sent events, one per text delta, then `done`
+
+Run: uv run python -m engine.server --device mps
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 from collections.abc import AsyncIterator, Callable
 import json
+import logging
+import sys
 import time
 
 from fastapi import FastAPI, Request
@@ -185,3 +190,37 @@ def create_app(worker: EngineWorker, generator: Generator, *, model_name: str, d
         return StreamingResponse(events, media_type="text/event-stream")
 
     return app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="barely-infers HTTP server")
+    parser.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--device", default="mps", choices=["mps", "cpu"])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--max-queue", type=int, default=64,
+                        help="waiting requests allowed before answering 503")
+    return parser
+
+
+def main() -> None:
+    import uvicorn
+
+    args = build_parser().parse_args()
+    logging.basicConfig(level=logging.INFO)
+    print(f"loading model on {args.device} ...", file=sys.stderr, flush=True)
+    generator = Generator(args.model, device=args.device)
+    # Warm up so the first request does not pay one-time device setup costs.
+    for _ in generator.generate("Hello", GenerationParams(max_new_tokens=8, temperature=0)):
+        pass
+    worker = EngineWorker(generator, max_queue=args.max_queue)
+    worker.start()
+    try:
+        app = create_app(worker, generator, model_name=args.model, device=args.device)
+        uvicorn.run(app, host=args.host, port=args.port)
+    finally:
+        worker.stop()
+
+
+if __name__ == "__main__":
+    main()

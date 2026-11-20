@@ -12,7 +12,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from engine.generator import GenerationParams
-from engine.server import TextStream, create_app, next_event, stream_events
+from engine.server import TextStream, build_parser, create_app, next_event, stream_events
 from engine.worker import EngineWorker, Job
 
 from tiny_model import build_tiny_model, make_generator
@@ -200,6 +200,13 @@ class ServerTests(unittest.TestCase):
         job, first = asyncio.run(scenario())
         self.assertEqual(first, 'data: {"text": "3"}\n\n')
         self.assertTrue(job.cancel.is_set())
+
+    def test_parser_defaults(self):
+        args = build_parser().parse_args([])
+        self.assertEqual(
+            (args.model, args.device, args.host, args.port, args.max_queue),
+            ("Qwen/Qwen2.5-0.5B-Instruct", "mps", "127.0.0.1", 8000, 64),
+        )
 
 
 if __name__ == "__main__":

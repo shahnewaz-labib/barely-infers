@@ -42,6 +42,61 @@ The first run downloads approximately 1 GB of model weights from Hugging Face
 into its local cache. Weights are not included in this repository. Use
 `--model /path/to/model` to load an existing local model directory.
 
+## Serve
+
+```bash
+uv run python -m engine.server --device mps        # http://127.0.0.1:8000
+```
+
+Options: `--model`, `--device`, `--host`, `--port`, `--max-queue` (default 64).
+The model loads and warms up before the server accepts requests.
+
+```text
+request ─► handler (asyncio) ─► queue ─► worker thread (owns the model)
+              ▲                                    │
+              └──────── token / done / error ──────┘
+```
+
+One worker runs one generation at a time. Concurrent requests wait in the
+queue; a client that disconnects is cancelled, even while still queued.
+
+| Endpoint | Returns |
+|---|---|
+| `GET /health` | `{"status", "model", "device", "queue_depth"}` |
+| `POST /v1/generate` | `{"text", "finish_reason", "usage", "timing"}` |
+| `POST /v1/generate_stream` | Server-sent events: `data: {"text": ...}` per delta, then `event: done` |
+
+Request body:
+
+| Field | Default | Allowed |
+|---|---|---|
+| `prompt` | required | non-empty string |
+| `max_tokens` | 128 | 1–1024 |
+| `temperature` | 0.7 | 0–2 (0 = greedy) |
+| `top_k` | null | ≥ 1 |
+| `top_p` | null | > 0 and ≤ 1 |
+
+```bash
+curl -s localhost:8000/health
+curl -s localhost:8000/v1/generate -H 'content-type: application/json' \
+  -d '{"prompt": "Once upon a time", "max_tokens": 32, "temperature": 0}'
+curl -sN localhost:8000/v1/generate_stream -H 'content-type: application/json' \
+  -d '{"prompt": "Once upon a time", "max_tokens": 32}'
+```
+
+`finish_reason` is `stop` (EOS), `length` (hit `max_tokens`) or `cancelled`.
+`timing` splits `queue_ms` (waiting) from `service_ms` (generating).
+
+| Status | Meaning |
+|---|---|
+| 400 | Prompt encodes to zero tokens, or prompt + `max_tokens` exceeds the context |
+| 422 | Field missing or out of range |
+| 503 | Queue full (`server busy`) |
+| 500 | Unexpected engine error; the server keeps serving |
+
+Errors are JSON `{"error": "..."}`. The streaming endpoint returns these as
+plain JSON too, because it waits for the first token before starting the stream.
+
 ## How it works
 
 ```text
@@ -58,6 +113,8 @@ prompt → token IDs → transformer → next-token scores → sampler
 | `engine/sampler.py` | Greedy, temperature, top-k, and top-p sampling |
 | `engine/generator.py` | Tokenization and generation loop |
 | `engine/cli.py` | Command-line interface and text streaming |
+| `engine/worker.py` | Worker thread that owns the model and serves queued jobs |
+| `engine/server.py` | FastAPI endpoints, request validation, SSE streaming |
 | `bench/bench_basic.py` | Initial performance measurements |
 
 ## Benchmark
