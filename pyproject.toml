@@ -9,6 +9,9 @@ dependencies = [
     "huggingface-hub>=1.28",
     "tokenizers>=0.23",
     "numpy>=2.5",
+    "fastapi>=0.165.0",
+    "uvicorn>=0.54.0",
+    "httpx>=0.28.1",
 ]
 
 # We run the engine straight from the repo (`python -m engine`),
