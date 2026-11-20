@@ -1,0 +1,52 @@
+{
+  "device": "mps",
+  "dtype": "torch.bfloat16",
+  "model": "Qwen2.5-0.5B-Instruct",
+  "prompt_tokens": 15,
+  "max_new_tokens": 64,
+  "temperature": 0,
+  "kv_cache": true,
+  "kv_cache_bytes_per_token": 12288,
+  "num_trials": 3,
+  "median": {
+    "prefill_ms": 33.3,
+    "ttft_ms": 30.9,
+    "decode_tok_per_s": 37.73,
+    "tpot_ms": 26.5,
+    "allocated_mem_mb": 988.1,
+    "kv_cache_peak_mb": 0.958464,
+    "kv_cache_peak_tokens": 78
+  },
+  "trials": [
+    {
+      "generated_tokens": 64,
+      "prefill_ms": 34.4,
+      "ttft_ms": 30.9,
+      "decode_tok_per_s": 27.43,
+      "tpot_ms": 36.5,
+      "allocated_mem_mb": 988.1,
+      "kv_cache_peak_mb": 0.958464,
+      "kv_cache_peak_tokens": 78
+    },
+    {
+      "generated_tokens": 64,
+      "prefill_ms": 33.3,
+      "ttft_ms": 29.7,
+      "decode_tok_per_s": 38.96,
+      "tpot_ms": 25.7,
+      "allocated_mem_mb": 988.1,
+      "kv_cache_peak_mb": 0.958464,
+      "kv_cache_peak_tokens": 78
+    },
+    {
+      "generated_tokens": 64,
+      "prefill_ms": 32.1,
+      "ttft_ms": 31.6,
+      "decode_tok_per_s": 37.73,
+      "tpot_ms": 26.5,
+      "allocated_mem_mb": 988.1,
+      "kv_cache_peak_mb": 0.958464,
+      "kv_cache_peak_tokens": 78
+    }
+  ]
+}

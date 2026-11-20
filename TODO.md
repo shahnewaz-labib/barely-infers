@@ -45,15 +45,15 @@
 
 **Target artifact:** FastAPI service with streaming · **Metric to capture:** behavior under concurrent load (expect queuing)
 
-- [ ] FastAPI app skeleton with health endpoint
-- [ ] `POST /v1/generate` — JSON `{prompt, max_tokens, temperature}` → completed text
-- [ ] `GET /v1/generate_stream` (SSE) — token-by-token streaming events
-- [ ] Async endpoints; single global engine instance behind a lock/queue
-- [ ] Request validation + graceful errors (bad params, context overflow)
-- [ ] Cancellation: client disconnect stops generation (freeing GPU work early)
-- [ ] Write own concurrent load tester `bench/load_test.py` (threads/asyncio + latency histogram)
-- [ ] Load test at concurrency = 1, 2, 4, 8 — plot throughput + p50/p95/p99 latency
-- [ ] 📊 Record results in `bench/results/M2_SERVER.md` (note where it flat-lines and why)
+- [x] FastAPI app skeleton with health endpoint
+- [x] `POST /v1/generate` — JSON `{prompt, max_tokens, temperature}` → completed text
+- [x] `POST /v1/generate_stream` (SSE) — token-by-token streaming events
+- [x] Async endpoints; single global engine owned by a worker thread behind a queue
+- [x] Request validation + graceful errors (bad params, context overflow)
+- [x] Cancellation: client disconnect stops generation (freeing GPU work early)
+- [x] Write own concurrent load tester `bench/load_test.py` (threads/asyncio + latency histogram)
+- [x] Load test at concurrency = 1, 2, 4, 8 — throughput + p50/p95/p99 latency (tables now; charts in M4)
+- [x] 📊 Record results in `bench/results/M2_SERVER.md` → **flat at ~38 tok/s; p50 latency 1.7 s → 13.5 s at 8 clients**
 
 ## Milestone 3 — Continuous batching (the core of the project)
 
@@ -93,5 +93,5 @@
 |---|---|---|---|
 | 2026-08-25 | M0 baseline | 9.7 (MPS, bf16) | naive full-recompute; prefill 290ms @15 tok |
 | | M1 KV cache | | |
-| | M2 server | | |
+| 2026-11-20 | M2 server | 38.4 (MPS, bf16) | flat across 1–8 clients; p50 latency 1.7 s → 13.5 s; server adds ~4 ms TTFT |
 | | M3 batching | | |

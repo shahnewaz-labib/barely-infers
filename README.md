@@ -5,14 +5,15 @@ and the next token. It barely infers. We're working on that.
 
 ## Status
 
-Milestone 1: a command-line generator with KV caching for Qwen2.5-0.5B-Instruct.
+Milestone 2: an HTTP server with streaming, on top of a KV-cached generator for
+Qwen2.5-0.5B-Instruct.
 The transformer forward pass, sampling, and generation loop are implemented
 directly in Python using PyTorch tensor operations. Existing libraries handle
 tokenization, model downloads, and safetensors loading.
 
 Each generation owns a cache of attention keys/values at every layer. The
 prompt is processed once, then only the newest token is fed through the model.
-HTTP serving and batching are next. See [TODO.md](TODO.md) for the roadmap.
+A worker thread serves requests one at a time behind a queue. Batching is next. See [TODO.md](TODO.md) for the roadmap.
 
 ## Run
 
@@ -127,6 +128,15 @@ Add `--no-kv-cache` for the naive path. Results are saved separately to
 `bench/results/kv_cache_mps.json` or `bench/results/naive_mps.json` (with `cpu`
 in the filename for CPU runs). Final performance comparisons will use milestone
 checkpoints and a shared benchmark methodology.
+
+To load-test the HTTP server, start it, then run:
+
+```bash
+uv run python bench/load_test.py --device mps     # concurrency 1,2,4,8
+```
+
+Results go to `bench/results/m2_server_mps.json`; the write-up is
+[M2_SERVER.md](bench/results/M2_SERVER.md).
 
 The benchmark loads the model once, warms up with eight greedy tokens once,
 then measures `--trials` greedy runs (default: 3) with the same prompt and token
