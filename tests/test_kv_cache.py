@@ -5,18 +5,16 @@ No model download or GPU is required.
 """
 
 from dataclasses import replace
-from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 import torch
-from safetensors.torch import save_file
 
 from engine.cache import KVCache
-from engine.config import ModelConfig
-from engine.generator import GenerationParams, GenerationStats, Generator
-from engine.model import Qwen2
+from engine.generator import GenerationParams, GenerationStats
+
+from tiny_model import build_tiny_model, make_generator
 
 
 class KVCacheTests(unittest.TestCase):
@@ -24,35 +22,7 @@ class KVCacheTests(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = TemporaryDirectory()
         cls.addClassCleanup(cls.directory.cleanup)
-        cls.cfg = ModelConfig(
-            model_name_or_path=cls.directory.name, vocab_size=32, hidden_size=16,
-            intermediate_size=24, num_hidden_layers=2, num_attention_heads=4,
-            num_key_value_heads=2, head_dim=4, rms_norm_eps=1e-6,
-            rope_theta=10000.0, tie_word_embeddings=False, max_position_embeddings=32,
-        )
-        rng = torch.Generator().manual_seed(42)
-
-        def weight(*shape):
-            return torch.randn(*shape, generator=rng) * 0.2
-
-        weights = {
-            "model.embed_tokens.weight": weight(32, 16),
-            "lm_head.weight": weight(32, 16),
-            "model.norm.weight": torch.ones(16),
-        }
-        for layer in range(2):
-            p = f"model.layers.{layer}"
-            for norm in ("input_layernorm", "post_attention_layernorm"):
-                weights[f"{p}.{norm}.weight"] = torch.ones(16)
-            for name, out_size in (("q_proj", 16), ("k_proj", 8), ("v_proj", 8)):
-                weights[f"{p}.self_attn.{name}.weight"] = weight(out_size, 16)
-                weights[f"{p}.self_attn.{name}.bias"] = weight(out_size)
-            weights[f"{p}.self_attn.o_proj.weight"] = weight(16, 16)
-            for name in ("gate_proj", "up_proj"):
-                weights[f"{p}.mlp.{name}.weight"] = weight(24, 16)
-            weights[f"{p}.mlp.down_proj.weight"] = weight(16, 24)
-        save_file(weights, str(Path(cls.directory.name) / "model.safetensors"))
-        cls.model = Qwen2(cls.cfg, device="cpu", dtype=torch.float32)
+        cls.cfg, cls.model = build_tiny_model(cls.directory.name)
 
     def test_cached_logits_match_full_forward_for_different_chunk_sizes(self):
         tokens = [2, 7, 3, 11, 5, 19, 4]
@@ -101,12 +71,7 @@ class KVCacheTests(unittest.TestCase):
             self.model.forward([1] * 33)
 
     def make_generator(self):
-        # Reuse the real generation loop without downloading a tokenizer/model.
-        gen = Generator.__new__(Generator)
-        gen.cfg, gen.model = self.cfg, self.model
-        gen.encode = lambda prompt: [int(token) for token in prompt.split()]
-        gen.eos_token_id = -1
-        return gen
+        return make_generator(self.cfg, self.model)
 
     def test_generation_matches_and_processes_only_new_tokens(self):
         gen = self.make_generator()
