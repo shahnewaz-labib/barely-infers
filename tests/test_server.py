@@ -1,6 +1,7 @@
 """HTTP API over the engine worker, exercised with the tiny CPU model."""
 
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 import threading
@@ -11,12 +12,29 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from engine.generator import GenerationParams
-from engine.server import create_app, next_event
+from engine.server import TextStream, create_app, next_event, stream_events
 from engine.worker import EngineWorker, Job
 
 from tiny_model import build_tiny_model, make_generator
 
 BODY = {"prompt": "2 7 3", "max_tokens": 5, "temperature": 0}
+
+
+def parse_sse(lines):
+    """Return [(event, data)] from SSE lines; unnamed events are "message"."""
+    events, name = [], "message"
+    for line in lines:
+        if line.startswith("event: "):
+            name = line[len("event: "):]
+        elif line.startswith("data: "):
+            events.append((name, json.loads(line[len("data: "):])))
+            name = "message"
+    return events
+
+
+class LiveRequest:
+    async def is_disconnected(self):
+        return False
 
 
 class ServerTests(unittest.TestCase):
@@ -140,6 +158,47 @@ class ServerTests(unittest.TestCase):
 
         job, event = asyncio.run(scenario())
         self.assertIsNone(event)
+        self.assertTrue(job.cancel.is_set())
+
+    def test_stream_matches_complete(self):
+        with self.client.stream("POST", "/v1/generate_stream", json=BODY) as response:
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))
+            events = parse_sse(response.iter_lines())
+        *deltas, (name, done) = events
+        self.assertEqual(name, "done")
+        self.assertTrue(all(n == "message" and set(d) == {"text"} for n, d in deltas))
+        complete = self.client.post("/v1/generate", json=BODY).json()["text"]
+        self.assertEqual("".join(d["text"] for _, d in deltas), complete)
+        self.assertEqual(done["finish_reason"], "length")
+        self.assertEqual(done["usage"], {"prompt_tokens": 3, "completion_tokens": 5})
+        self.assertEqual(set(done["timing"]), {"queue_ms", "service_ms", "total_ms"})
+
+    def test_stream_errors_are_plain_json(self):
+        response = self.client.post("/v1/generate_stream", json={**BODY, "max_tokens": 30})
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(response.headers["content-type"].startswith("application/json"))
+        self.assertIn("exceeds 32", response.json()["error"])
+
+    def test_text_stream_holds_partial_characters(self):
+        texts = {(1,): "a\ufffd", (1, 2): "a\u00e9", (1, 2, 3): "a\u00e9b"}
+        stream = TextStream(lambda ids: texts[tuple(ids)])
+        self.assertEqual([stream.push(1), stream.push(2), stream.push(3)], ["", "a\u00e9", "b"])
+        self.assertEqual(stream.flush(), "")
+
+    def test_closing_stream_sets_cancel(self):
+        async def scenario():
+            job = Job(prompt="2 7 3", params=GenerationParams(), loop=asyncio.get_running_loop(),
+                      out=asyncio.Queue())
+            job.out.put_nowait(("token", 4))
+            events = stream_events(job, LiveRequest(), self.gen, ("token", 3),
+                                   prompt_tokens=3, started_at=time.perf_counter())
+            first = await anext(events)
+            await events.aclose()
+            return job, first
+
+        job, first = asyncio.run(scenario())
+        self.assertEqual(first, 'data: {"text": "3"}\n\n')
         self.assertTrue(job.cancel.is_set())
 
 

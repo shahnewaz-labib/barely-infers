@@ -3,15 +3,18 @@
 Endpoints:
   GET  /health
   POST /v1/generate         complete text in one JSON response
+  POST /v1/generate_stream  server-sent events, one per text delta, then `done`
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
+import json
 import time
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .generator import GenerationParams, Generator
@@ -74,12 +77,72 @@ async def submit_and_wait_first(
     return job, event
 
 
-def timing(done: dict, started_at: float) -> dict:
+class TextStream:
+    """Turn token ids into text deltas without splitting multi-token characters.
+
+    Decoding a prefix that ends mid-character yields U+FFFD; that text is held
+    back until a later token completes the character.
+    """
+
+    def __init__(self, decode: Callable[[list[int]], str]):
+        self._decode = decode
+        self._ids: list[int] = []
+        self._sent = 0
+
+    def push(self, token_id: int) -> str:
+        self._ids.append(token_id)
+        text = self._decode(self._ids)
+        if text.endswith("\ufffd"):
+            return ""
+        return self._take(text)
+
+    def flush(self) -> str:
+        return self._take(self._decode(self._ids)) if self._ids else ""
+
+    def _take(self, text: str) -> str:
+        delta, self._sent = text[self._sent:], len(text)
+        return delta
+
+
+def done_payload(done: dict, prompt_tokens: int, started_at: float) -> dict:
     return {
-        "queue_ms": round(done["queue_ms"], 2),
-        "service_ms": round(done["service_ms"], 2),
-        "total_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        "finish_reason": done["finish_reason"],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": done["completion_tokens"]},
+        "timing": {
+            "queue_ms": round(done["queue_ms"], 2),
+            "service_ms": round(done["service_ms"], 2),
+            "total_ms": round((time.perf_counter() - started_at) * 1000, 2),
+        },
     }
+
+
+def sse(data: dict, event: str | None = None) -> str:
+    head = f"event: {event}\n" if event else ""
+    return f"{head}data: {json.dumps(data)}\n\n"
+
+
+async def stream_events(
+    job: Job, request: Request, generator: Generator, first_event: tuple,
+    prompt_tokens: int, started_at: float,
+) -> AsyncIterator[str]:
+    """SSE body. Closing it early (client gone) cancels the job."""
+    text = TextStream(generator.decode)
+    event = first_event
+    try:
+        while event[0] == "token":
+            if delta := text.push(event[1]):
+                yield sse({"text": delta})
+            event = await next_event(job, request)
+            if event is None:
+                return
+        if tail := text.flush():
+            yield sse({"text": tail})
+        if event[0] == "error":
+            yield sse({"error": event[1]["message"]}, "error")
+        else:
+            yield sse(done_payload(event[1], prompt_tokens, started_at), "done")
+    finally:
+        job.cancel.set()
 
 
 def create_app(worker: EngineWorker, generator: Generator, *, model_name: str, device: str) -> FastAPI:
@@ -98,21 +161,27 @@ def create_app(worker: EngineWorker, generator: Generator, *, model_name: str, d
         if isinstance(result, JSONResponse):
             return result
         job, event = result
-        ids = []
+        text, parts = TextStream(generator.decode), []
         while event[0] == "token":
-            ids.append(event[1])
+            parts.append(text.push(event[1]))
             event = await next_event(job, request)
             if event is None:
                 return client_gone()
         if event[0] == "error":
             return error_response(event[1]["status"], event[1]["message"])
-        done = event[1]
-        return {
-            "text": generator.decode(ids),
-            "finish_reason": done["finish_reason"],
-            "usage": {"prompt_tokens": len(generator.encode(body.prompt)),
-                      "completion_tokens": done["completion_tokens"]},
-            "timing": timing(done, started_at),
-        }
+        parts.append(text.flush())
+        prompt_tokens = len(generator.encode(body.prompt))
+        return {"text": "".join(parts), **done_payload(event[1], prompt_tokens, started_at)}
+
+    @app.post("/v1/generate_stream")
+    async def generate_stream(body: GenerateRequest, request: Request):
+        started_at = time.perf_counter()
+        result = await submit_and_wait_first(worker, generator, request, body)
+        if isinstance(result, JSONResponse):
+            return result
+        job, first_event = result
+        events = stream_events(job, request, generator, first_event,
+                               len(generator.encode(body.prompt)), started_at)
+        return StreamingResponse(events, media_type="text/event-stream")
 
     return app
